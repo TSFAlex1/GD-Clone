@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Dash — Beat-synced Level (Simulation VIP)</title>
+<style>
+  :root{--bg:#071026;--fg:#e6f7ff;--accent:#ff7b72}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:Inter,system-ui,Segoe UI,Roboto,Arial,sans-serif}
+  #wrap{display:flex;flex-direction:column;height:100vh}
+  header{height:56px;display:flex;align-items:center;justify-content:space-between;padding:0 14px;background:linear-gradient(180deg,rgba(255,255,255,0.02),transparent)}
+  #main{flex:1;display:flex;gap:10px;overflow:hidden}
+  #game{flex:1;position:relative;min-width:0}
+  canvas{width:100%;height:100%;display:block;background:linear-gradient(#081229,#03121a)}
+  .ui{position:absolute;left:12px;top:12px;background:rgba(0,0,0,0.45);padding:10px;border-radius:8px;z-index:20}
+  .controls{position:absolute;right:12px;top:12px;display:flex;gap:8px;z-index:20}
+  button{background:#0f1724;color:var(--fg);border:1px solid rgba(255,255,255,0.03);padding:6px 10px;border-radius:6px;cursor:pointer}
+  .sidebar{width:320px;background:linear-gradient(180deg,#071022,#041018);padding:12px;box-sizing:border-box;border-left:1px solid rgba(255,255,255,0.02)}
+  label{display:block;margin-top:10px;color:#9fb3c8;font-size:13px}
+  .muted{color:#9fb3c8;font-size:13px}
+  .shop-grid{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+  .color-swatch{width:44px;height:44px;border-radius:6px;border:2px solid rgba(0,0,0,0.3);cursor:pointer;display:flex;align-items:center;justify-content:center;font-weight:700}
+  .locked{opacity:0.45;position:relative}
+  .coin{color:gold;margin-left:6px}
+  #msg{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(0,0,0,0.7);padding:14px;border-radius:10px;display:none;z-index:50}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <header><div style="font-weight:700">Dash — Beat Sync (Simulation VIP)</div><div class="muted">Autostart · Beat-mapped level · Shop</div></header>
+  <div id="main">
+    <div id="game">
+      <canvas id="cv"></canvas>
+      <div class="ui" id="hud">Level: <span id="lvlName">Beat Level</span><br>Progress: <span id="prog">0%</span></div>
+      <div class="controls"><button id="btnPlay">Play</button><button id="btnPause">Pause</button><button id="btnRestart">Restart</button></div>
+      <div id="msg">Click to allow audio autoplay</div>
+    </div>
+    <div class="sidebar">
+      <div class="muted">Coins: <span id="coins">0</span> <span class="coin">●</span></div>
+      <label>Speed</label>
+      <input id="speed" type="range" min="0.7" max="1.6" step="0.05" value="1">
+      <label>Volume</label>
+      <input id="vol" type="range" min="0" max="1" step="0.01" value="0.7">
+      <label>Shop — buy cube colors (10 coins each)</label>
+      <div class="shop-grid" id="shop"></div>
+      <label class="muted">Notes</label>
+      <div class="muted">Level auto-completes at song end and awards +10 coins once per completion.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* === Configuration === */
+const AUDIO_FILE = 'Simulation-VIP.mp3'; // place audio file in same folder
+const COINS_PER_WIN = 10;
+const COLOR_PRICE = 10;
+const COLORS = ['#9be7ff','#ff9bb3','#ffd27f','#b39cff','#6bffb3','#f7a76c','#e6ff72','#7bd1ff'];
+
+/* === Setup canvas & resize === */
+const canvas = document.getElementById('cv');
+const ctx = canvas.getContext('2d');
+let DPR = Math.max(1, window.devicePixelRatio || 1);
+function fit(){
+  const r = canvas.getBoundingClientRect();
+  canvas.width = Math.floor(r.width * DPR);
+  canvas.height = Math.floor(r.height * DPR);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener('resize', fit);
+setTimeout(fit,50);
+
+/* === UI refs === */
+const hudProg = document.getElementById('prog');
+const btnPlay = document.getElementById('btnPlay');
+const btnPause = document.getElementById('btnPause');
+const btnRestart = document.getElementById('btnRestart');
+const coinsEl = document.getElementById('coins');
+const shopEl = document.getElementById('shop');
+const speedEl = document.getElementById('speed');
+const volEl = document.getElementById('vol');
+const msg = document.getElementById('msg');
+
+/* === Persistent state (localStorage) === */
+const LS_KEYS = {coins:'dash_coins_v1',owned:'dash_colors_v1',selected:'dash_color_v1',awarded:'dash_awarded_v1'};
+function getCoins(){return parseInt(localStorage.getItem(LS_KEYS.coins)||'0');}
+function setCoins(n){localStorage.setItem(LS_KEYS.coins, String(n)); coinsEl.textContent = n;}
+function getOwned(){const s=localStorage.getItem(LS_KEYS.owned); if(!s) return [0]; return JSON.parse(s);}
+function setOwned(arr){localStorage.setItem(LS_KEYS.owned, JSON.stringify(arr));}
+function getSelected(){return localStorage.getItem(LS_KEYS.selected) || '0';}
+function setSelected(i){localStorage.setItem(LS_KEYS.selected, String(i));}
+
+/* init coins & shop state */
+if(localStorage.getItem(LS_KEYS.coins)===null) setCoins(0);
+if(localStorage.getItem(LS_KEYS.owned)===null) setOwned([0]); // index 0 owned by default
+if(localStorage.getItem(LS_KEYS.selected)===null) setSelected('0');
+
+/* Build shop UI */
+function renderShop(){
+  shopEl.innerHTML = '';
+  const owned = getOwned();
+  const sel = parseInt(getSelected());
+  COLORS.forEach((c,i)=>{
+    const div = document.createElement('div');
+    div.className = 'color-swatch' + (owned.includes(i)?'':' locked');
+    div.style.background = c;
+    if(sel===i) div.style.outline = '3px solid rgba(255,255,255,0.2)';
+    div.title = owned.includes(i)?'Select color':'Locked — buy';
+    div.onclick = ()=>{ if(owned.includes(i)){ setSelected(i); renderShop(); } else { buyColor(i); }};
+    shopEl.appendChild(div);
+  });
+}
+function buyColor(i){
+  const owned = getOwned();
+  if(owned.includes(i)){ setSelected(i); renderShop(); return; }
+  const cur = getCoins();
+  if(cur < COLOR_PRICE){ alert('Not enough coins'); return; }
+  setCoins(cur - COLOR_PRICE);
+  owned.push(i); setOwned(owned);
+  setSelected(i);
+  renderShop();
+}
+renderShop();
+setCoins(getCoins());
+
+/* === Audio & beat analysis using Web Audio API === */
+const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+const audioCtx = new AudioContextClass();
+let audioBuffer = null;
+let beatTimes = []; // seconds
+let sourceNode = null;
+let gainNode = audioCtx.createGain();
+gainNode.connect(audioCtx.destination);
+gainNode.gain.value = parseFloat(volEl.value);
+
+/* fetch & decode audio, then analyze for beats (onset detection) */
+async function loadAndAnalyze(){
+  try{
+    const resp = await fetch(AUDIO_FILE);
+    const ab = await resp.arrayBuffer();
+    audioBuffer = await audioCtx.decodeAudioData(ab);
+    // Offline analysis: compute energy per window and detect peaks
+    const sampleRate = audioBuffer.sampleRate;
+    const channelData = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(0) : audioBuffer.getChannelData(0);
+    const frameSize = Math.floor(sampleRate * 0.02); // 20ms frames
+    const energy = [];
+    for(let i=0;i<channelData.length;i+=frameSize){
+      let e=0;
+      for(let j=i;j<Math.min(i+frameSize, channelData.length); j++) e += channelData[j]*channelData[j];
+      energy.push(e);
+    }
+    // moving average and peak pick
+    const history = 43; // ~ 0.86s of frames
+    for(let i=0;i<energy.length;i++){
+      let sum=0, count=0;
+      for(let j=Math.max(0,i-history); j<i; j++){ sum += energy[j]; count++; }
+      const avg = count? sum/count : 0;
+      if(energy[i] > avg * 2.6 && energy[i] > 1e-6){ // sensitivity
+        // convert frame index to time
+        const t = (i * frameSize) / sampleRate;
+        // avoid very close duplicates
+        if(beatTimes.length === 0 || t - beatTimes[beatTimes.length-1] > 0.12) beatTimes.push(t);
+      }
+    }
+    // fallback: if no beats found, create evenly spaced beats
+    if(beatTimes.length < 6){
+      beatTimes = [];
+      const dur = audioBuffer.duration;
+      const bpm = 140; // generic fallback
+      const interval = 60 / bpm;
+      for(let t=0.5; t<dur-0.5; t+=interval) beatTimes.push(t);
+    }
+    console.log('beats', beatTimes.length);
+  }catch(err){
+    console.error('audio load error', err);
+    alert('Failed to load audio. Make sure "'+AUDIO_FILE+'" is available in same folder.');
+  }
+}
+
+/* === Game level & spawn logic === */
+let level = {
+  name: 'Beat Level',
+  width: 20000, // virtual width
+  goal: null
+};
+let obstacles = []; // {x,type,width}
+let lastSpawnIndex = 0; // index in beatTimes we've spawned up to
+function buildLevelFromBeats(){
+  obstacles = [];
+  if(!beatTimes.length) return;
+  // Map beat time to x position: 1s of audio corresponds to runSpeed px of travel. We'll compute runSpeed later.
+  // We'll create obstacles at beatTimes and occasional spike clusters.
+  for(let i=0;i<beatTimes.length;i++){
+    const t = beatTimes[i];
+    // translate time -> x placeholder (actual mapping uses runSpeed during play)
+    obstacles.push({time:t, type:'spike', w:34});
+    // occasionally add gap or platform
+    if(Math.random() < 0.08) obstacles.push({time: t + 0.2, type:'gap', w: 120});
+    if(Math.random() < 0.06) obstacles.push({time: t + 0.35, type:'block', w: 120, h:80});
+    if(Math.random() < 0.02) obstacles.push({time: t + 0.05, type:'cp', w:10});
+  }
+  level.goal = (audioBuffer? audioBuffer.duration : 60) * 1000; // placeholder in ms; we'll treat goal using audio end
+}
+
+/* === Player / physics / playback mapping === */
+const player = {x:120,y:0,w:34,h:34,vx:0,vy:0,ground:true,alive:true,selectedColor:COLORS[parseInt(getSelected())] || COLORS[0]};
+let camX = 0;
+const gravity = 2600;
+const jumpV = -820;
+let playing = false;
+let startTimestamp = 0; // audioCtx.currentTime at start
+let runSpeedBase = 360; // px/s at speed=1
+speedEl.addEventListener('input', ()=>{});
+volEl.addEventListener('input', ()=>{ gainNode.gain.value = parseFloat(volEl.value); });
+
+/* spawn system: convert beat times to spawn X positions using runSpeed and song currentTime */
+function spawnObstaclesForTime(currentAudioTime){
+  const lookAhead = 2.4; // seconds ahead to spawn obstacles (so they appear on screen in time)
+  while(lastSpawnIndex < obstacles.length && obstacles[lastSpawnIndex].time <= currentAudioTime + lookAhead){
+    const ob = obstacles[lastSpawnIndex];
+    const spawnX = (ob.time - currentAudioTime) * getRunSpeed() + player.x + 600; // ahead of player
+    // add actual instance with world x
+    spawned.push({x: spawnX, type: ob.type, w: ob.w || 34, h: ob.h || 80});
+    lastSpawnIndex++;
+  }
+}
+
+/* spawned obstacles (world positions) */
+let spawned = [];
+
+/* collision helpers */
+function rectOverlap(a,b){ return !(b.x > a.x + a.w || b.x + b.w < a.x || b.y > a.y + a.h || b.y + b.h < a.y); }
+
+/* run speed mapping */
+function getRunSpeed(){ return runSpeedBase * parseFloat(speedEl.value); }
+
+/* === Audio playback control === */
+function playAudioFromStart(){
+  if(!audioBuffer) return;
+  if(sourceNode) try{ sourceNode.stop(); }catch(e){}
+  sourceNode = audioCtx.createBufferSource();
+  sourceNode.buffer = audioBuffer;
+  sourceNode.connect(gainNode);
+  sourceNode.onended = onAudioEnded;
+  sourceNode.start(0);
+  startTimestamp = audioCtx.currentTime;
+  playing = true;
+  lastSpawnIndex = 0;
+  spawned = [];
+  player.x = 120; player.y = getGroundY() - player.h; player.vy = 0; player.alive = true;
+  buildLevelFromBeats();
+}
+
+/* pause/resume (stop and re-create at offset) */
+let pausedAt = 0;
+function pauseAudio(){
+  if(!playing) return;
+  pausedAt = audioCtx.currentTime - startTimestamp;
+  if(sourceNode) { sourceNode.disconnect(); try{ sourceNode.stop(); }catch(e){} sourceNode = null; }
+  playing = false;
+}
+function resumeAudio(){
+  if(!audioBuffer) return;
+  if(sourceNode) try{ sourceNode.stop(); }catch(e){}
+  sourceNode = audioCtx.createBufferSource();
+  sourceNode.buffer = audioBuffer;
+  sourceNode.connect(gainNode);
+  sourceNode.onended = onAudioEnded;
+  sourceNode.start(0, pausedAt);
+  startTimestamp = audioCtx.currentTime - pausedAt;
+  playing = true;
+}
+
+/* when audio ends -> complete level and award coins */
+function onAudioEnded(){
+  playing = false;
+  // award coins only once per file playthrough (use a simple timestamp lock)
+  const awardedFlag = localStorage.getItem(LS_KEYS.awarded) || '';
+  const token = (Math.floor(Date.now()/1000/60)); // minute-granularity token to avoid repeated spamming
+  if(awardedFlag !== token){
+    const cur = getCoins(); setCoins(cur + COINS_PER_WIN);
+    localStorage.setItem(LS_KEYS.awarded, token);
+    alert('Song ended. +'+COINS_PER_WIN+' coins awarded.');
+    renderShop();
+  }
+}
+
+/* === Game loop / spawning / rendering === */
+function getCurrentAudioTime(){
+  if(!playing) return 0;
+  return audioCtx.currentTime - startTimestamp;
+}
+function getGroundY(){ return canvas.clientHeight - 120; }
+
+function update(dt){
+  if(!playing) return;
+  const audioTime = getCurrentAudioTime();
+  // spawn obstacles based on beat timeline
+  spawnObstaclesForTime(audioTime);
+  // player moves right at runSpeed
+  const rs = getRunSpeed();
+  player.x += rs * dt;
+  // simple vertical physics
+  if(!player.ground){
+    player.vy += gravity * dt;
+    player.y += player.vy * dt;
+    if(player.y + player.h >= getGroundY()){ player.y = getGroundY() - player.h; player.vy = 0; player.ground = true; }
+  }
+  // move spawned obstacles left relative to camera
+  camX = player.x - 160;
+  // collision detection with spikes and blocks
+  for(let i=spawned.length-1;i>=0;i--){
+    const ob = spawned[i];
+    // remove obstacles if passed far left
+    if(ob.x - camX < -120){ spawned.splice(i,1); continue; }
+    // simple spike logic: type 'spike' triangle at ground
+    if(ob.type === 'spike'){
+      const spikeRect = {x: ob.x, y: getGroundY()-34, w: ob.w, h: 34};
+      const pRect = {x: player.x, y: player.y, w: player.w, h: player.h};
+      if(rectOverlap(pRect, spikeRect) && player.alive){ player.alive = false; playing = false; setTimeout(()=>{ respawnAtCheckpoint(); }, 600); }
+    } else if(ob.type === 'gap'){
+      // gaps are absence of ground; if player's x inside gap range and y at ground -> fall
+      const gx = ob.x, gw = ob.w;
+      if(player.x + player.w/2 > gx && player.x + player.w/2 < gx + gw){
+        // if player is grounded and over gap -> fall
+        if(player.ground){ player.ground = false; player.vy = 60; }
+      }
+    } else if(ob.type === 'block'){
+      // simple platform collision on top
+      const bx = ob.x, by = getGroundY() - (ob.h || 80);
+      const blockRect = {x: bx, y: by, w: ob.w, h: ob.h || 80};
+      const pRect = {x: player.x, y: player.y, w: player.w, h: player.h};
+      // landing
+      if(player.vy > 0 && player.y + player.h <= by + 10 && rectOverlap({x:player.x,y:player.y+player.vy*dt,w:player.w,h:player.h},{x:bx,y:by,w:ob.w,h:ob.h})){
+        player.y = by - player.h; player.vy = 0; player.ground = true;
+      }
+    } else if(ob.type === 'cp'){
+      // checkpoint update
+      if(player.x > ob.x) { checkpoint = ob.x + 30; spawned.splice(i,1); }
+    }
+  }
+  // progress computed from audio duration
+  const prog = Math.min(1, audioBuffer ? getCurrentAudioTime() / audioBuffer.duration : player.x / level.width);
+  hudProg.textContent = Math.round(prog*100) + '%';
+}
+
+/* respawn */
+let checkpoint = 120;
+function respawnAtCheckpoint(){
+  player.x = checkpoint; player.y = getGroundY() - player.h; player.vy = 0; player.ground = true; player.alive = true;
+  // resume audio at checkpoint corresponding time (map x->time)
+  if(audioBuffer){
+    // find nearest beat/time that corresponds to checkpoint x mapping: we approximate mapping used in spawning
+    // We'll compute desired audio time as (player.x - player.x) / runSpeed + currentAudioTime -> simpler: restart from current time + small offset
+    // For simplicity just resume audio from time proportional to checkpoint:
+    const desiredTime = Math.max(0, (checkpoint - player.x) / getRunSpeed() + getCurrentAudioTime());
+    try{
+      if(sourceNode) { sourceNode.disconnect(); try{ sourceNode.stop(); }catch(e){} sourceNode = null; }
+      sourceNode = audioCtx.createBufferSource();
+      sourceNode.buffer = audioBuffer;
+      sourceNode.connect(gainNode);
+      sourceNode.onended = onAudioEnded;
+      const offset = Math.min(desiredTime, audioBuffer.duration - 0.01);
+      sourceNode.start(0, offset);
+      startTimestamp = audioCtx.currentTime - offset;
+      playing = true;
+    }catch(e){ console.warn('respawn audio resume failed', e); }
+  }
+}
+
+/* render */
+function render(){
+  fit();
+  const w = canvas.width / DPR, h = canvas.height / DPR;
+  ctx.clearRect(0,0,w,h);
+  // background
+  const g = ctx.createLinearGradient(0,0,0,h);
+  g.addColorStop(0,'#081226'); g.addColorStop(1,'#02121b');
+  ctx.fillStyle = g; ctx.fillRect(0,0,w,h);
+  // parallax shapes
+  ctx.save(); ctx.translate(-camX*0.15,0);
+  for(let i=0;i<6;i++){ ctx.fillStyle = 'rgba(255,255,255,'+(0.02 + i*0.02)+')'; ctx.fillRect(i*360 + 60, h-300 - i*18, 640, 220); }
+  ctx.restore();
+  // ground
+  const gy = getGroundY();
+  ctx.fillStyle = '#0e2b1f'; ctx.fillRect(0,gy,w,h-gy);
+  // draw spawned obstacles
+  ctx.save(); ctx.translate(-camX,0);
+  for(const ob of spawned){
+    if(ob.type === 'spike'){
+      const sx = ob.x, size = ob.w || 34, sy = gy - 34;
+      const count = Math.max(1, Math.floor(size / 34));
+      for(let i=0;i<count;i++){
+        const px = sx + i*34;
+        ctx.beginPath(); ctx.moveTo(px, sy+34); ctx.lineTo(px+17, sy); ctx.lineTo(px+34, sy+34); ctx.closePath();
+        ctx.fillStyle = '#ff6b6b'; ctx.fill(); ctx.strokeStyle = '#b33b3b'; ctx.stroke();
+      }
+    } else if(ob.type === 'block'){
+      const bx = ob.x, bh = ob.h || 80;
+      ctx.fillStyle = '#3b7a52'; ctx.fillRect(bx, gy - bh, ob.w, bh); ctx.strokeStyle = '#245136'; ctx.strokeRect(bx, gy - bh, ob.w, bh);
+    } else if(ob.type === 'cp'){
+      ctx.fillStyle = '#ffd166'; ctx.fillRect(ob.x, gy - 60, 8, 60); ctx.fillStyle = '#000'; ctx.fillText('CP', ob.x - 6, gy - 68);
+    }
+  }
+  // goal marker at end of audio timeline (visual)
+  if(audioBuffer){
+    const goalX = player.x + (audioBuffer.duration - getCurrentAudioTime()) * getRunSpeed() + 600;
+    ctx.fillStyle = '#ffd700'; ctx.fillRect(goalX, gy - 140, 12, 140);
+  }
+  ctx.restore();
+  // draw player
+  player.selectedColor = COLORS[parseInt(getSelected())] || COLORS[0];
+  ctx.fillStyle = player.selectedColor;
+  ctx.fillRect(player.x - camX, player.y, player.w, player.h);
+  // progress bar
+  ctx.fillStyle = 'rgba(255,255,255,0.06)'; ctx.fillRect(12,12,360,12);
+  const prog = audioBuffer? Math.min(1,getCurrentAudioTime()/audioBuffer.duration) : Math.min(1,player.x/level.width);
+  ctx.fillStyle = '#9be7ff'; ctx.fillRect(12,12,360*prog,12);
+}
+
+/* main loop */
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(0.033,(now - last)/1000);
+  last = now;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* input: jump on space/click; long press for slightly higher jump */
+let hold = false, holdT=0;
+function beginJump(){ if(!player.ground) return; player.vy = jumpV; player.ground = false; hold = true; holdT = 0; }
+function endJump(){ hold = false; holdT = 0; }
+window.addEventListener('keydown', e=>{ if(e.code === 'Space') { e.preventDefault(); beginJump(); } if(e.code==='KeyR') restart(); });
+window.addEventListener('keyup', e=>{ if(e.code === 'Space') endJump(); });
+canvas.addEventListener('pointerdown', ()=>beginJump());
+canvas.addEventListener('pointerup', ()=>endJump());
+
+/* UI controls */
+btnPlay.onclick = async ()=>{
+  try{ if(audioCtx.state === 'suspended') await audioCtx.resume(); }catch(e){}
+  if(!audioBuffer){ await loadAndAnalyze(); buildLevelFromBeats(); }
+  try{ playAudioFromStart(); }catch(e){ console.warn('play failed', e); msg.style.display='block'; }
+};
+btnPause.onclick = ()=>{ if(playing) pauseAudio(); else resumeAudio(); };
+btnRestart.onclick = ()=>{ if(sourceNode){ try{ sourceNode.stop(); }catch(e){} sourceNode=null; } lastSpawnIndex=0; spawned=[]; playAudioFromStart(); };
+
+/* Autostart: attempt to load and play immediately */
+(async ()=>{
+  try{
+    await loadAndAnalyze();
+    buildLevelFromBeats();
+    // try to resume audio context then play
+    try{ if(audioCtx.state === 'suspended') await audioCtx.resume(); }catch(e){}
+    // attempt autoplay; browsers may block; handle promise rejection
+    try{
+      playAudioFromStart();
+    }catch(err){
+      console.warn('autoplay blocked', err);
+      msg.style.display = 'block';
+      msg.textContent = 'Click to allow audio autoplay';
+      msg.onclick = async ()=>{ msg.style.display='none'; try{ if(audioCtx.state === 'suspended') await audioCtx.resume(); }catch(e){} playAudioFromStart(); };
+    }
+  }catch(err){ console.error('init error', err); alert('Initialization failed. See console.'); }
+})();
+
+/* shop rendering update and coins display */
+function refreshUI(){ setCoins(getCoins()); renderShop(); }
+refreshUI();
+
+/* helper: renderShop uses COLORS; already created above */
+renderShop();
+
+/* ensure volume reflect */
+gainNode.gain.value = parseFloat(volEl.value);
+
+</script>
+</body>
+</html>
